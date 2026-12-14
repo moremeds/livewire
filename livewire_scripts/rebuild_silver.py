@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -276,6 +276,35 @@ def _carry_forward(
         artifacts.extend(resolved)
         affected.append(previous)
     return artifacts, affected
+
+
+# Only this immutable generation served new listings with Massive's Dec 7–11
+# session labels shifted back one day. Never infer a relabel from price alone.
+_MISDATED_GENERATION = "20261213T100736.584904Z-a54c817367154fd19fa3647ffb3d79f3"
+
+
+def _exact_session_relabel(client: SilverClient, item: StagedSymbol, entries: list[ManifestArtifact]) -> bool:
+    if len(entries) != 2 or not all(e.path.startswith(f"generations/{_MISDATED_GENERATION}/") for e in entries):
+        return False
+    daily = next((e for e in entries if e.path.endswith("/1d.parquet")), None)
+    if daily is None or not any(e.path.endswith("/factors.parquet") for e in entries):
+        return False
+    if any(_sha256(client.root / e.path) != e.sha256 for e in entries):
+        return False
+    old = pq.ParquetFile(client.root / daily.path).read().to_pylist()
+    if not old or not all(date(2026, 12, 6) <= r["trade_date"] <= date(2026, 12, 10) for r in old):
+        return False
+    rows = item.rows
+    if any(r["source"] != "massive" or r["price_basis"] != "raw" for r in rows[: len(old)]):
+        return False
+    # Compare AFTER both normal trims. Every served bar must survive, including
+    # symbol id, adjusted OHLCV and both factors. Later appends are harmless.
+    new = adjust_daily_rows(rows, item.intervals, revision=1)
+    shifted = [(day + timedelta(days=1), *values) for day, *values in _daily_semantics(old)]
+    if shifted != _daily_semantics(new)[: len(old)]:
+        return False
+    print(f"{item.symbol}: verified session relabel of {len(old)} Silver rows", file=sys.stderr)
+    return True
 
 
 def _matches_existing(
@@ -731,7 +760,9 @@ def _run_snapshot(
                 "reason": item.window["reason"],
             }
             for item in staged
-            if item.symbol in previous_start and item.window["start"] > previous_start[item.symbol].isoformat()
+            if item.symbol in previous_start
+            and item.window["start"] > previous_start[item.symbol].isoformat()
+            and not _exact_session_relabel(client, item, artifact_index.get(item.symbol, []))
         ]
         regressed = set() if args.allow_window_regression else {item["symbol"] for item in regressions}
         publishable = [item for item in staged if item.symbol not in regressed]

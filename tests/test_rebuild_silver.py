@@ -656,6 +656,33 @@ def test_targeted_rebuild_keeps_previously_published_symbols_in_the_manifest(tmp
 _BACK_ADJUSTED_LEAK = 4.548
 
 
+def test_only_exact_session_relabel_can_move_the_served_start(tmp_path, monkeypatch):
+    # Simulated mislabel of HFA's 2026-12-07 close observed on the mini.
+    root, silver = tmp_path / "lake", tmp_path / "silver"
+    report = tmp_path / "report.json"
+    args = ["--tickers", "HFA", "--failure-output", str(report)]
+
+    def rebuild():
+        rebuild_silver.run(args, data_lake_root=root, silver_root=silver, as_of_date=date(2026, 12, 14))
+        return json.loads(report.read_text())["window_regressions"]
+
+    _seed_bronze(root, "HFA", [("2026-12-06", 17.7432)])
+    assert not rebuild()
+    old = _silver_artifact(silver, "HFA", "/1d.parquet")
+    _seed_bronze(root, "HFA", [("2026-12-07", 17.7432)])
+    assert rebuild()  # An unrelated generation must remain protected.
+    generation = old.relative_to(silver).parts[1]
+    monkeypatch.setattr(rebuild_silver, "_MISDATED_GENERATION", generation)
+    _seed_bronze(root, "HFA", [("2026-12-07", 17.83)])  # substitute the open
+    assert rebuild()
+    assert _silver_artifact(silver, "HFA", "/1d.parquet") == old
+    _seed_bronze(root, "HFA", [("2026-12-07", 17.7432)])
+    assert not rebuild()
+    new = pq.ParquetFile(_silver_artifact(silver, "HFA", "/1d.parquet")).read()
+    assert new["trade_date"].to_pylist() == [date(2026, 12, 7)]
+    assert not rebuild()
+
+
 def test_a_new_bad_bar_that_shortens_the_window_does_not_publish(tmp_path):
     """THE core invariant. A corrupt bar arriving at the newest edge is the LAST
     break, so the suffix rule would start the window at it and publish that single

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Silver can correct December daily labels in the affected generation when every served row survives both quality checks with identical values and factors.
+- Missing Nasdaq data or unavailable volume now lets daily recovery try the next provider.
+
 - Massive equity daily bars keep their UTC session label across REST and flat files. Daily staging and cached replay reject wrong-day partitions. Existing misdated files require a separate verified repair.
 - CBOE daily ingestion tries the official CSV even when chart requests fail. The fallback preserves history and rejects invalid new prices. Close-only series outside the existing SPX/RUT convention still require OHLC from another source.
 - IB intraday catch-up excludes the UTC run day so that a still-open bar cannot become permanent in an append-only file.

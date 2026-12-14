@@ -116,6 +116,17 @@ class TestGetDailyBar:
         assert bar.source == "nasdaq:etf"
 
     @responses.activate
+    def test_unavailable_nasdaq_data_and_volume_continue_to_stooq(self):
+        url = _nasdaq_url("KO")
+        responses.add(responses.GET, url, json={"status": {"rCode": 200}, "data": None})
+        row = {"date": "03/09/2026", "volume": "N/A"}
+        responses.add(responses.GET, url, json=_nasdaq_payload("KO", row, asset_class="etf"))
+        responses.add(responses.GET, "https://stooq.com/q/d/l/", body="No data")
+        with _make_client() as client:
+            assert client.get_daily_bar("KO", __import__("datetime").date(2026, 3, 9)) is None
+        assert len(responses.calls) == 3
+
+    @responses.activate
     def test_falls_back_to_stooq_after_nasdaq_miss(self):
         responses.add(
             responses.GET,

@@ -112,6 +112,8 @@ gap      = expected − actual
 
 ### Providers — floors roll; re-measure before trusting a number
 
+- Nasdaq can return null data or N/A volume. Continue the fallback chain without fabricating volume. → test: `tests/test_daily_bar_fallback.py::TestGetDailyBar::test_unavailable_nasdaq_data_and_volume_continue_to_stooq` · pm:2026-12-14-nasdaq-unavailable-volume
+
 - Massive equity daily aggregate labels use the UTC date; stage and replay both reject a date outside its day partition. Intraday timestamps remain instants. → test: `tests/test_massive_time.py`, `tests/test_massive_daily_flatfile_store.py` · pm:2026-12-14-massive-daily-session-label
 
 - Massive flat-file GET floor is a rolling 5 years (2021-07-28 on 2026-07-29); LIST advertises 2003 and lies. Probe entitlement with GET, never LIST. Never delete raw partitions. The floor is derived from the scan date, never hardcoded. → test: `tests/test_housekeeping.py::test_apply_deletes_only_the_unprotected` · pm:2026-07-29-flatfile-get-floor-list-lies, pm:2026-07-29-massive-floor-derived-from-scan-date
@@ -168,6 +170,8 @@ gap      = expected − actual
 - The digest enumerates nothing itself — it renders `status.collect()`, so a check reaches both surfaces or neither. Disk headroom is reported for the lake volume _and_ the internal volume. → test: `tests/test_nightly_digest.py` · pm:2026-08-10-nightly-disk-line-wrong-volume
 
 ### Silver
+
+- The December label correction requires the affected immutable generation and exact one-day correspondence after both trims, including identity, volume and factors. → test: `tests/test_rebuild_silver.py::test_only_exact_session_relabel_can_move_the_served_start` · pm:2026-12-14-silver-session-relabel
 
 - Two trims, in order: the deterministic 2021-06 seed-boundary check on raw bronze (trims to the post-seed window, never quarantines), then the blind >6.0 continuity scan on the adjusted series with durable triage verdicts exempting confirmed real moves. Everything published is silver grade _at the 6.0 definition_. → test: `tests/test_rebuild_silver.py::test_seed_corrupt_symbol_publishes_its_post_seed_window_rather_than_quarantining` · pm:2026-07-18-silver-seed-floor-blind-heuristic
 - Quarantine omits a failed in-scope symbol from the next manifest; old immutable generations remain for already-pinned readers. Readers select daily and factors from the same pinned manifest. Factor intervals stay wider than the daily window. → test: `tests/test_silver_atomic_publication.py`
