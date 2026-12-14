@@ -162,6 +162,8 @@ def backfill_ticker(
 ) -> TickerOutcome:
     """Fetch and merge all chunks for one ticker. Returns the outcome."""
     outcome = TickerOutcome(ticker=ticker)
+    # Catch-up is append-only: it cannot correct an in-progress bar tomorrow.
+    run_day = datetime.now(_UTC).date()
     contract = _make_contract(ticker, asset_class)
     bar_size = INTRADAY_IB_BAR_SIZE[timeframe]
     chunks = (
@@ -195,6 +197,9 @@ def backfill_ticker(
 
         for bar in bars:
             row = ib_bar_to_row(bar, symbol_id)
+            if row["bar_timestamp"].date() >= run_day:
+                outcome.rejected += 1
+                continue
             issues = validate_intraday_bar(
                 _BarRow(row["bar_timestamp"]),
                 ticker,

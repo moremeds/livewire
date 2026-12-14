@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Massive equity daily bars keep their UTC session label across REST and flat files. Daily staging and cached replay reject wrong-day partitions. Existing misdated files require a separate verified repair.
+- CBOE daily ingestion tries the official CSV even when chart requests fail. The fallback preserves history and rejects invalid new prices. Close-only series outside the existing SPX/RUT convention still require OHLC from another source.
+- IB intraday catch-up excludes the UTC run day so that a still-open bar cannot become permanent in an append-only file.
+
 - The volatility 5m/30m catch-up reaches back to each ticker's newest stored bar (`intraday-backfill --from-latest`, capped by the declared `intraday_catchup_max_days`, 120). A fixed 7-day window healed only outages shorter than itself: the Gateway was down 2026-08-24..09-01, the first run back reached 08-27, and 08-21..26 stayed missing in all 13 series besides VIX. The gap registry now has `g1-g3-volatility-5m` and `-30m` rows over `volatility-intraday`, read from `bar_timestamp` and routed to IB as Tier B; before, no row covered volatility intraday at all.
 - `repair-legacy-basis` repairs a legacy chunk downloaded at another adjustment vintage: an audit item of `klass: chunk` names `[start, end)` windows and a split factor, and only rows inside them are rescaled, when fresh IB measures that factor against the rows on both sides and those sides agree with each other. Silver showed these chunks as a step and its inverse a year or more apart (PZZA x0.5 on 2004-05-25, x2 on 2005-05-25), most of them on a late-May download boundary.
 - An IB seed or backfill no longer stores the session still trading. The 2026-09-23 commodity seed stored partial 09-23 bars for all 14 COIL contracts and CT_202612, and the daily lane, which fetches only past the latest stored date, never replaced them. `historical` now runs as a ledger run and measures the bars it drops.

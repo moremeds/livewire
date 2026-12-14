@@ -27,6 +27,16 @@ def test_observed_rest_and_s3_timestamps_map_to_same_trade_date(expected, rest_m
     assert massive_timestamp_to_trade_date(s3_instant) == expected
 
 
+def test_december_daily_window_keeps_monday_not_sunday():
+    # SPY, Massive unadjusted REST and day_aggs on the mini, 2026-12-07.
+    bar = MassiveClient.normalize_daily_bar(
+        {"t": 1796608800000, "o": 724.86, "h": 725.64, "l": 718.92, "c": 721.14, "v": 40041227.770513},
+        ticker="SPY",
+    )
+    assert bar.trade_date == date(2026, 12, 7)
+    assert _us_ts_to_iso_date(datetime(2026, 12, 7, 2, tzinfo=UTC)) == "2026-12-07"
+
+
 def test_naive_provider_timestamp_is_rejected():
     with pytest.raises(ValueError, match="timezone-aware"):
         massive_timestamp_to_trade_date(datetime(2024, 6, 3, 4, 0))

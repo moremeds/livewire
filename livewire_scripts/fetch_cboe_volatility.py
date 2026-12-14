@@ -25,6 +25,7 @@ from rich.console import Console
 
 from clients.constants import declared
 from clients.http_retry import get_with_retry
+from clients.trading_calendar import is_trading_day
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:  # pragma: no cover
@@ -37,11 +38,7 @@ from livewire_scripts.paths import warehouse_dir
 console = Console()
 
 CBOE_HISTORICAL_URL = "https://cdn.cboe.com/api/global/delayed_quotes/charts/historical/_{symbol}.json"
-CBOE_DAILY_PRICE_CSV_URLS = {
-    "VIX": "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
-    "SPX": "https://cdn.cboe.com/api/global/us_indices/daily_prices/SPX_History.csv",
-    "RUT": "https://cdn.cboe.com/api/global/us_indices/daily_prices/RUT_History.csv",
-}
+CBOE_DAILY_PRICE_CSV_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/{symbol}_History.csv"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PRESET = SCRIPT_DIR.parent / "presets" / "volatility.json"
@@ -54,6 +51,14 @@ def _symbol_id(symbol: str) -> int:
     return int(h[:14], 16)
 
 
+def _get_cboe(url: str) -> httpx.Response:
+    return get_with_retry(
+        lambda: httpx.get(url, timeout=30, follow_redirects=True),
+        attempts=declared("cboe_retry_attempts"),
+        backoff_s=declared("cboe_retry_backoff_s"),
+    )
+
+
 def fetch_cboe_historical(symbol: str) -> list[dict[str, Any]]:
     """Fetch historical OHLCV data from CBOE's public API.
 
@@ -63,45 +68,44 @@ def fetch_cboe_historical(symbol: str) -> list[dict[str, Any]]:
     url = CBOE_HISTORICAL_URL.format(symbol=symbol)
     console.print(f"  Fetching {symbol} from {url}")
 
-    resp = get_with_retry(
-        lambda: httpx.get(url, timeout=30, follow_redirects=True),
-        attempts=declared("cboe_retry_attempts"),
-        backoff_s=declared("cboe_retry_backoff_s"),
-    )
-
-    data = resp.json()
-    bars = data.get("data", [])
+    data = _get_cboe(url).json()
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        raise ValueError(f"{symbol}: chart response has no bar list")
+    bars = data["data"]
     console.print(f"  {symbol}: received {len(bars)} bars")
     return bars
 
 
 def fetch_cboe_official_csv_backup(symbol: str) -> list[dict[str, Any]]:
-    """Fetch official CBOE daily-price CSV rows for symbols with known backups."""
-    url = CBOE_DAILY_PRICE_CSV_URLS.get(symbol.upper())
-    if not url:
-        return []
-
+    """Fetch official OHLC, or the legacy SPX/RUT close-only representation."""
+    symbol = symbol.upper()
+    url = CBOE_DAILY_PRICE_CSV_URL.format(symbol=symbol)
     console.print(f"  Fetching {symbol} official CSV backup from {url}")
-    resp = httpx.get(url, timeout=30, follow_redirects=True)
-    resp.raise_for_status()
+    reader = csv.DictReader(StringIO(_get_cboe(url).text.removeprefix(chr(0xFEFF))), strict=True)
+    ohlc = reader.fieldnames == ["DATE", "OPEN", "HIGH", "LOW", "CLOSE"]
+    if not ohlc and not (symbol in {"SPX", "RUT"} and reader.fieldnames == ["DATE", symbol]):
+        raise ValueError(f"{symbol}: no supported OHLC in official CSV: {reader.fieldnames}")
 
     rows = []
-    for raw in csv.DictReader(StringIO(resp.text)):
-        trade_date = datetime.strptime(raw["DATE"], "%m/%d/%Y").date().isoformat()
-        if {"OPEN", "HIGH", "LOW", "CLOSE"}.issubset(raw):
-            open_value = raw["OPEN"]
-            high_value = raw["HIGH"]
-            low_value = raw["LOW"]
-            close_value = raw["CLOSE"]
+    for raw in reader:
+        if None in raw:
+            raise ValueError(f"{symbol}: extra CSV fields at line {reader.line_num}")
+        trade_date = datetime.strptime(raw["DATE"], "%m/%d/%Y").date()
+        if ohlc:
+            # A historical field may be blank (LTV, 2025-04-09). Keep it
+            # invalid until the locked merge determines whether we need it.
+            open_value, high_value, low_value, close_value = (raw[k] or "nan" for k in ("OPEN", "HIGH", "LOW", "CLOSE"))
         else:
-            # CBOE's SPX daily CSV is close-only. Preserve the official close
-            # while fitting the existing volatility OHLC bronze schema.
-            close_value = raw[symbol.upper()]
+            # An SPX/RUT cash close belongs to an equity session. The SPX
+            # file can repeat Friday's close with a Sunday date.
+            if not is_trading_day(trade_date):
+                continue
+            close_value = raw[symbol]
             open_value = high_value = low_value = close_value
 
         rows.append(
             {
-                "date": trade_date,
+                "date": trade_date.isoformat(),
                 "open": open_value,
                 "high": high_value,
                 "low": low_value,
@@ -182,6 +186,8 @@ def write_bronze_parquet(
     table: pa.Table,
     symbol: str,
     warehouse_dir: Path,
+    *,
+    append_only: bool = False,
 ) -> Path:
     """Write table to bronze parquet, merging with existing data."""
     bronze_dir = warehouse_dir / "data-lake" / "bronze" / f"asset_class={ASSET_CLASS}" / f"symbol={symbol}"
@@ -190,6 +196,7 @@ def write_bronze_parquet(
 
     with symbol_lock(parquet_path):
         # Merge with existing data if present
+        new_rows = table
         if parquet_path.exists():
             existing = pq.ParquetFile(parquet_path).read()
 
@@ -199,15 +206,11 @@ def write_bronze_parquet(
             if extra_cols:
                 existing = existing.select(expected_columns)
 
-            existing_dates = set(d.as_py() for d in existing.column("trade_date"))
-
-            # Filter to only new dates
-            new_dates_mask = pa.compute.invert(
-                pa.compute.is_in(
-                    table.column("trade_date"),
-                    pa.array(list(existing_dates), type=pa.date32()),
-                )
-            )
+            dates = existing["trade_date"]
+            if append_only and existing.num_rows:
+                new_dates_mask = pa.compute.greater(table["trade_date"], pa.compute.max(dates))
+            else:
+                new_dates_mask = pa.compute.invert(pa.compute.is_in(table["trade_date"], value_set=dates))
             new_rows = table.filter(new_dates_mask)
 
             if new_rows.num_rows > 0:
@@ -220,6 +223,12 @@ def write_bronze_parquet(
             else:
                 console.print(f"  {symbol}: no new rows to add")
                 return parquet_path
+
+        for column in ("open", "high", "low", "close"):
+            invalid = pa.compute.invert(pa.compute.fill_null(pa.compute.is_finite(new_rows[column]), False))
+            if pa.compute.any(invalid).as_py():
+                bad_date = new_rows["trade_date"].filter(invalid)[0].as_py()
+                raise ValueError(f"{symbol} {bad_date}: no finite {column}; not publishing")
 
         # Sort by date
         indices = pa.compute.sort_indices(table, sort_keys=[("trade_date", "ascending")])
@@ -273,12 +282,20 @@ def main() -> int:
     unfetched: list[str] = []
     for symbol in symbols:
         try:
-            bars = fetch_cboe_historical(symbol)
+            try:
+                bars = fetch_cboe_historical(symbol)
+            except httpx.HTTPStatusError as exc:
+                console.print(f"  [yellow]{symbol}: CBOE HTTP {exc.response.status_code} - {exc}[/yellow]")
+                bars = []
+            except (httpx.HTTPError, ValueError) as exc:
+                console.print(f"  [yellow]{symbol}: chart unavailable - {exc}[/yellow]")
+                bars = []
             try:
                 backup_bars = fetch_cboe_official_csv_backup(symbol)
             except Exception as backup_exc:
                 console.print(f"  [yellow]{symbol}: official CSV backup skipped - {backup_exc}[/yellow]")
                 backup_bars = []
+            csv_only = not bars
             bars = append_official_backup_bars(symbol, bars, backup_bars)
             if not bars:
                 unfetched.append(symbol)
@@ -286,15 +303,12 @@ def main() -> int:
                 continue
 
             table = bars_to_table(symbol, bars)
-            write_bronze_parquet(table, symbol, args.warehouse)
+            write_bronze_parquet(table, symbol, args.warehouse, append_only=csv_only)
 
             # Show date range
             dates = [date.fromisoformat(b["date"]) for b in bars]
             console.print(f"  {symbol}: {min(dates)} → {max(dates)}\n")
 
-        except httpx.HTTPStatusError as exc:
-            unfetched.append(symbol)
-            console.print(f"  [red]{symbol}: CBOE HTTP {exc.response.status_code} - {exc}[/red]")
         except Exception as e:
             unfetched.append(symbol)
             console.print(f"  [red]{symbol}: error - {e}[/red]")

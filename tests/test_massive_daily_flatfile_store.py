@@ -196,16 +196,21 @@ def test_staging_decode_failure_preserves_the_prior_raw_date(tmp_path):
     assert {path.name: path.read_bytes() for path in store.raw_path(day).iterdir()} == before
 
 
-def test_scan_detects_cross_date_duplicate(tmp_path):
+def test_rejects_wrong_session_at_staging_and_on_cached_replay(tmp_path):
     store = MassiveDailyFlatfileStore(tmp_path, bucket_count=1)
-    days = [date(2024, 6, 3), date(2024, 6, 4)]
-    # Both days use the same window_start (same trade_date) — composite key collides on scan.
-    for index, day in enumerate(days):
-        source = tmp_path / f"{index}.csv.gz"
-        _write_day(source, [_row("AAPL", _TS_20240603)])
-        store.stage_gzip(day, source)
+    day = date(2024, 6, 3)
+    wrong = date(2024, 6, 4)
+    source = tmp_path / "day.csv.gz"
+    _write_day(source, [_row("AAPL", _TS_20240603)])
+    with pytest.raises(ValueError, match="does not match partition"):
+        store.stage_gzip(wrong, source)
+    assert not store.has_raw_date(wrong)
+    store.stage_gzip(day, source)
     with pytest.raises(ValueError, match="duplicate raw daily"):
-        list(store.scan_bucket_by_ticker(0, days))
+        list(store.scan_bucket_by_ticker(0, [day, day]))
+    store.raw_path(day).rename(store.raw_path(wrong))
+    with pytest.raises(ValueError, match="does not match partition"):
+        list(store.scan_bucket_by_ticker(0, [wrong]))
 
 
 def test_scan_ignores_empty_bucket(tmp_path):
