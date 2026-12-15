@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
-from zoneinfo import ZoneInfo
-
-_ET = ZoneInfo("America/New_York")
+from datetime import UTC, date, datetime
 
 
 def massive_timestamp_to_trade_date(timestamp: datetime) -> date:
-    """Map a timezone-aware Massive event timestamp to its U.S. trade date."""
+    """Read a Massive daily session label, not an intraday event time.
+
+    Both the 02:00 UTC windows and the older New York midnight/close
+    windows carry the session in the UTC date.
+    """
     if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise ValueError("Massive timestamp must be timezone-aware")
-    return timestamp.astimezone(_ET).date()
+    return timestamp.astimezone(UTC).date()

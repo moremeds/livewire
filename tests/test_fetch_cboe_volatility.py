@@ -160,8 +160,22 @@ class TestOfficialCsvBackup:
             }
         ]
 
-    def test_unsupported_symbol_has_no_csv_backup(self):
-        assert fetch_cboe_official_csv_backup("VVIX") == []
+    def test_vvix_close_only_is_not_full_ohlc(self):
+        # CBOE daily-price CSV, observed from macmini on 2026-12-14.
+        resp = httpx.Response(200, request=_REQUEST, text="DATE,VVIX\n12/11/2026,106.250000\n")
+        with patch("livewire_scripts.fetch_cboe_volatility.httpx.get", return_value=resp):
+            with pytest.raises(ValueError, match="VVIX: no supported OHLC"):
+                fetch_cboe_official_csv_backup("VVIX")
+
+    def test_spx_repeated_sunday_close_is_not_an_equity_session(self):
+        # All three rows are in the CBOE SPX CSV fetched on 2026-12-14.
+        csv_text = "DATE,SPX\n12/04/2026,7297.070000\n12/06/2026,7297.070000\n12/07/2026,7222.540000\n"
+        with patch(
+            "livewire_scripts.fetch_cboe_volatility.httpx.get",
+            return_value=httpx.Response(200, request=_REQUEST, text=csv_text),
+        ):
+            bars = fetch_cboe_official_csv_backup("SPX")
+        assert [bar["date"] for bar in bars] == ["2026-12-04", "2026-12-07"]
 
     def test_appends_only_csv_rows_newer_than_json(self):
         json_bars = [
@@ -578,6 +592,67 @@ class TestMainExitCode:
         ):
             assert main() == 0
 
+    def test_chart_rejection_does_not_block_official_ohlc_or_replace_history(self, tmp_path, monkeypatch):
+        # LTV CSV observed on macmini 2026-12-14. Its 2025-04-09 low is absent.
+        csv_text = (
+            "DATE,OPEN,HIGH,LOW,CLOSE\n"
+            "04/08/2025,23.410000,41.860000,23.030000,35.650000\n"
+            "04/09/2025,30.830000,31.170000,,23.580000\n"
+            "04/10/2025,24.160000,43.330000,23.610000,25.700000\n"
+            "12/11/2026,17.060000,17.140000,14.390000,15.120000\n"
+        )
+        # Use the stored bar from the mini (not the incomplete CSV bar).
+        old_bar = {"date": "2025-04-09", "open": 30.83, "high": 31.17, "low": 0.0, "close": 23.58, "volume": 0}
+        later_bar = {"date": "2025-04-11", "open": 28.10, "high": 31.75, "low": 22.94, "close": 23.38, "volume": 0}
+        path = write_bronze_parquet(bars_to_table("LTV", [old_bar, later_bar]), "LTV", tmp_path)
+        old = _read_single_parquet(path)
+        monkeypatch.setattr("clients.http_retry.time.sleep", lambda _: None)
+        responses = [_status_response(403), _status_response(503), httpx.Response(200, request=_REQUEST, text=csv_text)]
+        with (
+            patch("sys.argv", ["prog", "--symbols", "LTV", "--warehouse", str(tmp_path)]),
+            patch("livewire_scripts.fetch_cboe_volatility.httpx.get", side_effect=responses) as get,
+        ):
+            assert main() == 0
+        assert [call.args[0].rsplit("/", 1)[-1] for call in get.call_args_list] == [
+            "_LTV.json",
+            "LTV_History.csv",
+            "LTV_History.csv",
+        ]
+        merged = _read_single_parquet(path)
+        assert merged.slice(0, 2).equals(old)
+        assert merged["trade_date"].to_pylist() == [date(2025, 4, 9), date(2025, 4, 11), date(2026, 12, 11)]
+        assert merged["close"][2].as_py() == 15.12
+
+    @pytest.mark.parametrize("bad_low", ["", "NaN", "inf"])
+    def test_invalid_new_csv_bar_does_not_publish(self, bad_low, tmp_path):
+        # Corrupt the observed 2026-12-11 LTV row on purpose.
+        csv_text = f"DATE,OPEN,HIGH,LOW,CLOSE\n12/11/2026,17.06,17.14,{bad_low},15.12\n"
+        with (
+            patch("sys.argv", ["prog", "--symbols", "LTV", "--warehouse", str(tmp_path)]),
+            patch(
+                "livewire_scripts.fetch_cboe_volatility.httpx.get",
+                side_effect=[_status_response(403), httpx.Response(200, request=_REQUEST, text=csv_text)],
+            ),
+        ):
+            assert main() == 1
+        assert not list(tmp_path.rglob("*.parquet"))
+
+    def test_duplicate_new_csv_date_preserves_original_parquet(self, tmp_path):
+        # Official LTV prices, mini probe 2026-12-14. Inject a duplicate new date.
+        old = {"date": "2026-12-10", "open": 11.89, "high": 15.57, "low": 11.26, "close": 15.15, "volume": 0}
+        path = write_bronze_parquet(bars_to_table("LTV", [old]), "LTV", tmp_path)
+        before = path.read_bytes()
+        text = "DATE,OPEN,HIGH,LOW,CLOSE\n" + "12/11/2026,17.06,17.14,14.39,15.12\n" * 2
+        with (
+            patch("sys.argv", ["prog", "--symbols", "LTV", "--warehouse", str(tmp_path)]),
+            patch(
+                "livewire_scripts.fetch_cboe_volatility.httpx.get",
+                side_effect=[_status_response(403), httpx.Response(200, request=_REQUEST, text=text)],
+            ),
+        ):
+            assert main() == 1
+        assert path.read_bytes() == before
+
     def test_returns_1_when_a_symbol_is_still_unfetched_after_retries(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr("clients.http_retry.time.sleep", lambda _seconds: None)
 
@@ -633,7 +708,7 @@ class TestMainExitCode:
             patch("sys.argv", ["prog", "--symbols", "VIX", "--warehouse", str(tmp_path)]),
             patch(
                 "livewire_scripts.fetch_cboe_volatility.httpx.get",
-                side_effect=[_bars_response(bars), _status_response(503)],
+                side_effect=[_bars_response(bars), _status_response(404)],
             ),
         ):
             assert main() == 0

@@ -110,7 +110,7 @@ class MassiveDailyFlatfileStore:
             )
             bucket_col = pc.take(bucket_lookup, ticker_dict.indices)
 
-            # window_start is ns since epoch at midnight America/New_York.
+            # A daily window is a session label, not necessarily New York midnight.
             ts_us = pc.cast(
                 pc.divide(src["window_start"], pa.scalar(1000, type=pa.int64())),
                 pa.timestamp("us", tz="UTC"),
@@ -120,6 +120,8 @@ class MassiveDailyFlatfileStore:
                 type=pa.string(),
             )
 
+            if trade_date_strs.unique().to_pylist() != [day.isoformat()]:
+                raise ValueError(f"daily trade_date does not match partition {day}")
             volume_int = pc.cast(src["volume"], pa.int64(), safe=False)
 
             bronze = pa.table(
@@ -198,10 +200,12 @@ class MassiveDailyFlatfileStore:
                 yield
                 return
 
-    def _open_bucket_files(self, bucket: int, days: list[date]) -> list[pq.ParquetFile]:
+    def _open_bucket_files(self, bucket: int, days: list[date]) -> list[tuple[date, pq.ParquetFile]]:
         with self._read_dates(days):
             return [
-                pq.ParquetFile(self.bucket_path(day, bucket)) for day in days if self.bucket_path(day, bucket).exists()
+                (day, pq.ParquetFile(self.bucket_path(day, bucket)))
+                for day in days
+                if self.bucket_path(day, bucket).exists()
             ]
 
     def scan_bucket_by_ticker(
@@ -214,7 +218,7 @@ class MassiveDailyFlatfileStore:
         """K-way merge sorted daily bucket files, buffering one ticker at a time."""
         files = self._open_bucket_files(bucket, days)
         try:
-            iterators = [self._iter_path_rows(file, batch_size) for file in files]
+            iterators = [self._iter_path_rows(file, batch_size, day) for day, file in files]
             heap: list[tuple[str, str, int, dict[str, Any]]] = []
             for index, rows in enumerate(iterators):
                 try:
@@ -245,12 +249,15 @@ class MassiveDailyFlatfileStore:
             if current_ticker is not None:
                 yield current_ticker, current_rows
         finally:
-            for file in files:
+            for _, file in files:
                 file.close()
 
     @staticmethod
-    def _iter_path_rows(parquet_file: pq.ParquetFile, batch_size: int) -> Iterator[dict[str, Any]]:
+    def _iter_path_rows(parquet_file: pq.ParquetFile, batch_size: int, day: date) -> Iterator[dict[str, Any]]:
+        expected = day.isoformat()
         for batch in parquet_file.iter_batches(batch_size=batch_size, columns=RAW_DAILY_SCHEMA.names):
+            if batch.column("trade_date").unique().to_pylist() != [expected]:
+                raise ValueError(f"daily trade_date does not match partition {day}")
             yield from batch.to_pylist()
 
     @staticmethod

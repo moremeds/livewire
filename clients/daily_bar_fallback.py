@@ -117,10 +117,15 @@ class DailyBarFallbackClient:
         if payload.get("status", {}).get("rCode") != 200:
             return None
 
-        rows = payload.get("data", {}).get("tradesTable", {}).get("rows", [])
+        table = (payload.get("data") or {}).get("tradesTable") or {}
         target = trade_date.strftime("%m/%d/%Y")
-        for row in rows:
+        for row in table.get("rows") or []:
             if row.get("date") != target:
+                continue
+            try:
+                volume = self._parse_integer(row.get("volume"))
+            except ValueError:
+                # Nasdaq can quote a price with N/A volume. Try the next source.
                 continue
             return FallbackDailyBar(
                 trade_date=trade_date,
@@ -128,7 +133,7 @@ class DailyBarFallbackClient:
                 high=self._parse_decimal(row.get("high")),
                 low=self._parse_decimal(row.get("low")),
                 close=self._parse_decimal(row.get("close")),
-                volume=self._parse_integer(row.get("volume")),
+                volume=volume,
                 source=f"nasdaq:{asset_class}",
             )
         return None

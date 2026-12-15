@@ -250,6 +250,25 @@ class TestBackfillTicker:
 
 
 class TestQualityHookIntegration:
+    def test_catchup_never_persists_the_utc_run_day(self, tmp_path, monkeypatch):
+        # VIX 5m, mini on 2026-12-14 at 13:21 UTC, while the bar was still open.
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 14, 13, 21, tzinfo=tz)
+
+        monkeypatch.setattr(backfill_intraday, "datetime", Clock)
+        bar = SimpleNamespace(
+            date=Clock(2026, 12, 14, 13, 20, tzinfo=UTC), open=23.76, high=23.82, low=23.76, close=23.8, volume=0
+        )
+        ib = MagicMock()
+        ib.get_historical_data.return_value = [bar]
+        bronze = IntradayBronzeClient(bronze_dir=tmp_path, timeframe="5m")
+        monkeypatch.setattr(backfill_intraday, "compute_intraday_chunks_for_days", lambda *_: [("1 W", "")])
+        outcome = backfill_ticker("VIX", "5m", 1, ib, bronze, asset_class="volatility", lookback_days=7)
+        assert outcome.rejected == 1 and outcome.bars_inserted == 0
+        assert not list(tmp_path.rglob("*.parquet"))
+
     def test_quality_hook_writes_findings_without_any_send(self, tmp_path, monkeypatch):
         from clients.quality_detector import QualityFlag, run_detection
 

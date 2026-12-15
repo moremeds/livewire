@@ -1,5 +1,13 @@
 # Todo
 
+## Silver recovery (2026-12-14)
+
+Graph `A -> B,C -> D`.
+- [x] A depends_on: [] Pin mini release, PR and applied Silver revision.
+- [x] B depends_on: [A] Mini replay verified all 138 rows across 49 histories after normal trims, including AGXI. All 266 unrelated artifact references in the sample stayed unchanged.
+- [x] C depends_on: [A] Trace 20 index symbols, interior differences and remaining provider gaps. Test unavailable Nasdaq payloads in the existing fallback chain. All 109,019 Bronze-only rows were legacy. The 12 stale index histories have breaks adjacent to those rows. Six of eight index basis checks disagree on splits.
+- [ ] D depends_on: [B,C] Run regression and full checks, update PR 180, verify CI and release. Confirm scope before any additional production replacement, then verify the manifest, catalog and Apex against the same revision.
+
 Active task lists live here. Completed sections move to [archive.md](archive.md).
 
 ## Rolling futures production rollout (2026-09-23)
@@ -586,3 +594,10 @@ Three paths to actually break the ~88-min floor, none of which are in PR #28:
 3. **Per-day delta sidecar**: keep the monolithic `1m.parquet` for reads as-is, but write incremental updates to `1m.delta/date=YYYY-MM-DD.parquet`. A separate compaction job folds the deltas into the monolith periodically (weekly?). Every reader has to union the monolith with whatever's in the delta dir at read time. Less invasive than option 1 — the monolithic file's API stays — but adds a non-trivial compaction service and a read-time correctness invariant.
 
 Recommendation: option 1, when we're ready to coordinate the reader updates. Until then, daily catch-up takes ~50–90 min on this hardware and that is the actual ceiling, not a software bug.
+
+## 2026-12-14 Production recovery
+A (depends_on: []): inventory mini sources, jobs, and damaged files.
+B (depends_on: [A]): correct Massive daily sessions and CBOE fallback; test both.
+C (depends_on: [A]): verify additive IB catch-up and preserved DIA history.
+D (depends_on: [B,C]): validate candidate data, review, and gate production replacement on authorization.
+Graph: A -> B,C -> D.
